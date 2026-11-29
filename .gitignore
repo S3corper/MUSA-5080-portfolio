@@ -29,5 +29,9 @@ Thumbs.db
 
 # Local knitr caches; publish rendered HTML and Quarto's _freeze results.
 **/*_cache/
+# Assignment 5's knitr cache is redirected here by assignment5.qmd.
+/_cache/
+# Assignment 5's generated plots are embedded in its rendered HTML.
+/_figures/
 # Intermediate figures are published under docs/ and preserved in _freeze/.
 /assignments/*_files/

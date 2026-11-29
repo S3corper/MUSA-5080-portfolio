@@ -8,6 +8,7 @@ format:
     toc: true
     code-fold: true
     df-print: kable
+    embed-resources: true
 execute:
   warning: false
   message: false
@@ -16,6 +17,8 @@ execute:
 knitr:
   opts_chunk:
     cache.lazy: false
+    # This path is relative to this qmd, so ../ keeps cache files at project root.
+    cache.path: "../_cache/assignment5/"
 ---
 
 ```{=html}
@@ -25,6 +28,7 @@ main table { width: 100%; font-size: 0.9rem; line-height: 1.45; }
 main table th, main table td { overflow-wrap: normal; word-break: normal; }
 main table td[style*="text-align: right"] { white-space: nowrap; }
 main details { overflow-x: auto; }
+main strong, main p code, main li code, main td code { color: #ffa07a; }
 </style>
 ```
 
@@ -43,7 +47,7 @@ Build a model that predicts **single-family sale prices in Chicago, 2023–2025*
 | `chicago_train.csv` | About 80% of the houses, **with** sale prices |
 | `chicago_test.csv` | The other 20%, **without** sale prices. You predict them; we score you. |
 
-The test houses were held out by house, not by sale, so a house that sold twice is entirely on one side. Your CV RMSE is your estimate. Your test RMSE is the truth. **If they're far apart, something leaked.**
+The test houses were held out by house, not by sale, so a house that sold twice is entirely on one side. Your **CV RMSE** is your estimate. Your **test RMSE** is the truth. **If they're far apart, something leaked.**
 
 **Due:** Friday, October 30. All teammates renders the file on their portfolio and every member submits that link on Canvas. One teammate uploads `team_XX_predictions.csv`.
 
@@ -52,16 +56,16 @@ The test houses were held out by house, not by sale, so a house that sold twice 
 ### Rules
 
 ::: {.callout-important}
-## 1. Clean training rows once, in Part 1. Never drop test rows.
+## 1. Clean **training rows** once, in Part 1. Never drop **test rows**.
 You must predict every test house, so fill NAs in a feature rather than filtering.
 
 ## 2. Stay inside the time window
 Open data from 2023–2025 only.
 
-## 3. No leakage
+## 3. No **leakage**
 Nothing built from sale prices. *Would the Assessor have this number for a house that didn't sell?*
 
-## 4. The outcome stays in dollars
+## 4. The **outcome** stays in dollars
 Transform predictors, not `sale_price`.
 
 ## 5. No prices from the test fold or the future
@@ -84,6 +88,18 @@ No features built from other houses' sale prices.
 
 Load the packages and set display options. Modeling functions are defined alongside their use in Part 2.
 
+### A tiny map for first-time readers
+
+Think of this assignment as a recipe: open the house list, check and clean the training rows, look for patterns, try models fairly, study their mistakes, and finally predict the hidden test prices. A row is one house sale. A column is one fact about that sale, such as its age or number of bedrooms. The computer does the counting; your job is to decide what the counts and pictures mean.
+
+R reads a pipe (`%>%`) as “then do this next.” For example, this little recipe first takes `all_sales` and then counts the rows in each split:
+
+```r
+all_sales %>% count(split)
+```
+
+The result should have one count for `train` and one for `test`. We keep those groups separate because training prices are known and test prices are hidden.
+
 ```{r}
 #| label: setup
 #| cache: false
@@ -92,13 +108,14 @@ library(tidycensus)
 library(sf)
 library(spdep)
 options(scipen = 999)
-# Invalidate downstream caches when code or input data changes, while allowing
-# prose-only edits to reuse the model results. Setup always restores packages.
-knitr::opts_chunk$set(cache.extra = list(
-  code = knitr::knit_code$get(),
-  data = tools::md5sum(c("data/assignment5/chicago_train.csv",
-                        "data/assignment5/chicago_test.csv"))
-))
+# Chunk code and dependencies invalidate only the chunks that need to run again.
+# Input fingerprints also invalidate cached results when a source dataset changes.
+# The cache itself lives in _cache/assignment5/ at the project root.
+knitr::opts_chunk$set(cache.extra = tools::md5sum(c(
+  "data/assignment5/chicago_train.csv",
+  "data/assignment5/chicago_test.csv",
+  "data/assignment5/acs_tracts_income_2023.rds"
+)))
 ```
 
 ```{r}
@@ -107,7 +124,6 @@ knitr::opts_chunk$set(cache.extra = list(
 money <- scales::label_dollar(accuracy = 1)
 pct <- scales::label_percent(accuracy = 0.1)
 theme_set(theme_minimal(base_size = 12))
-dir.create("reports/assignment5", recursive = TRUE, showWarnings = FALSE)
 ```
 
 ### Load both files together (provided)
@@ -136,6 +152,19 @@ Useful sources: the [Chicago Data Portal](https://data.cityofchicago.org) (find 
 ## Part 1: Clean and explore
 
 Decide which training sales are market sales. Record each rule, why, and how many it removed. Then explore: at least four plots, including a map of price.
+
+### Step 1: decide which rows can teach the model
+
+Imagine the training rows are practice questions with answer keys: they have a sale price. Test rows are the quiz questions with the answers covered. We may remove a training row only when we can explain why it is not a useful single-house sale. We never remove a test row, because the final model must make a guess for every quiz question.
+
+This small R example keeps training rows that are not marked as multi-parcel sales. Read it from left to right: start with `all_sales`, keep rows matching both rules, then save the result as `train_single`.
+
+```r
+train_single <- all_sales %>%
+  filter(split == "train", is_multisale == 0)
+```
+
+The full cleaning code below also checks that the price is a real positive number and writes down how many rows each rule removes. We keep unusually cheap and expensive sales because a surprising value alone does not prove that it is wrong.
 
 ```{r}
 #| label: part-1
@@ -360,10 +389,22 @@ We fill the six predictors that have missing values with medians from the fittin
 
 We use the cleaned training data to see how prices relate to size, age and location. These plots help us choose what to test in the models. We then use cross-validation to see whether those choices help.
 
+### Step 2: look before guessing
+
+A plot is like a picture of many rows at once. For example, `aes(x, y)` tells `ggplot()` which column goes along the bottom and which goes up the side. Each dot below is one house: size goes across, and its known price goes up. We look for a pattern, but we do not assume that a pattern proves why a price is high or low.
+
+```r
+ggplot(st_drop_geometry(train), aes(building_000sf, sale_price)) +
+  geom_point()
+```
+
+Here `st_drop_geometry()` temporarily takes the map coordinates off the table so the plot can focus on two columns. The full plots below add labels, color, and display settings to make the patterns easier to inspect.
+
 We start by looking at the price distribution. We want to see where most sales fall and how far the highest prices are from the rest. Errors on those expensive houses can have a big effect on RMSE. The labels are in millions, so `$1m` means $1,000,000. We are only changing the labels, not the prices.
 
 ```{r}
 #| label: price-histogram
+#| fig-path: ../_figures/assignment5/
 #| fig-alt: "Histogram of all cleaned training sale prices in dollars, showing a long upper tail."
 #| fig-cap: "Prices are right-skewed. The dollar-axis histogram retains every cleaned training sale."
 ggplot(st_drop_geometry(train), aes(sale_price)) +
@@ -376,6 +417,7 @@ Next, we compare building size with price. Do bigger houses sell for more, and h
 
 ```{r}
 #| label: price-size
+#| fig-path: ../_figures/assignment5/
 #| fig-alt: "Reported building area versus sale price for cleaned training houses, with logarithmic display axes."
 #| fig-cap: "Building size and price; both display axes are logarithmic. The regression outcome remains dollars."
 ggplot(st_drop_geometry(train), aes(building_000sf * 1000, sale_price)) +
@@ -388,6 +430,7 @@ We also look at price against building age. We want to see whether a straight-li
 
 ```{r}
 #| label: age-price
+#| fig-path: ../_figures/assignment5/
 #| fig-alt: "Building age versus sale price for cleaned training houses, with a logarithmic price display axis."
 #| fig-cap: "Prices vary widely within building ages; age alone is not a cleaning rule."
 ggplot(st_drop_geometry(train), aes(building_age, sale_price)) +
@@ -399,6 +442,7 @@ Finally, we map the sales to see where higher and lower prices cluster. Each poi
 
 ```{r}
 #| label: training-price-map
+#| fig-path: ../_figures/assignment5/
 #| fig-alt: "Map of cleaned training house locations colored by sale price on a logarithmic scale."
 #| fig-cap: "Cleaned training sales. Color uses a logarithmic price scale; no expensive records are hidden."
 #| fig-height: 7
@@ -661,6 +705,17 @@ f11 <- sale_price ~ building_000sf + building_age + num_bedrooms + num_full_bath
 
 This loop follows Week 7. We fill missing predictors using the fitting rows before calling `lm()`. We keep the raw predictions, including negative values, when we calculate error. We do not replace them with zero. Negative predictions show where this linear model gives an impossible house value.
 
+### Step 3: practice on houses whose answers we know
+
+**Cross-validation** is a fair practice game. We hide one group of training prices, teach the model with the other groups, and ask it to guess the hidden group. Then we repeat until every house has had a turn being hidden. `folds == k` means “this house is in the group we are hiding right now.”
+
+```r
+validation <- folds == 1       # the houses we hide this round
+fitting <- !validation         # the other houses we teach with
+```
+
+Those two lines are a tiny example of the masks used inside `cv_predictions()`. The function repeats the same idea for all ten folds. Because each model uses the same folds, their scores are an apples-to-apples comparison.
+
 ```{r}
 #| label: validation-functions
 cv_predictions <- function(formula, data, fold_id) {
@@ -696,7 +751,21 @@ We use five nearest neighbors and row-standardized weights, as in the notes. Dup
 
 ### Compare the models
 
-We run each formula on the same rows and folds. For each one, we subtract held-out predictions from actual prices, calculate dollar RMSE and Moran's I, and add a row to the log. A positive residual means we predicted too low; a negative one means we predicted too high.
+We run each formula on the same rows and folds. For each one, we subtract held-out predictions from actual prices, calculate dollar **RMSE** and **Moran's I**, and add a row to the log. A positive **residual** means we predicted too low; a negative one means we predicted too high.
+
+### Step 4: write down each guess and its mistake
+
+The model uses the columns on the right side of `~` to guess the column on the left. For example, `sale_price ~ building_000sf + building_age` asks R to guess price from size and age. A model is a recipe for making guesses; it does not know the true price of a test house.
+
+```r
+simple_formula <- sale_price ~ building_000sf + building_age
+actual_price <- 250000       # the known sale price of one practice house
+guessed_price <- 220000      # the model's guess for that house
+residual <- actual_price - guessed_price
+residual                     # 30000: the guess was $30,000 too low
+```
+
+If the residual is positive, the guess was too small. If it is negative, the guess was too big. RMSE combines all the errors into one dollar score, while Moran's I checks whether nearby houses tend to have similar leftover errors. The model log lets us see what each new ingredient changed.
 
 ```{r}
 #| label: part-2
@@ -851,9 +920,6 @@ model_log <- model_log %>%
     notes = "Same grouped folds; median filling inside fitting folds; raw dollar predictions"
   )
 
-write_csv(model_log, "reports/assignment5/model_log.csv")
-
-
 knitr::kable(
   model_log %>%
     select(model, added, cv_rmse, moran_i) %>%
@@ -915,9 +981,6 @@ knitr::kable(
     align = c("l", "r", "r", "r", "r"),
   caption = "Held-out errors for sales up to $100,000"
 )
-write_csv(size_summary, "reports/assignment5/size_alternatives.csv")
-write_csv(low_price_summary, "reports/assignment5/low_price_comparison.csv")
-
 # Compare the earlier tract model and selected model within the same ten folds.
 fold_scores <- tibble(
   fold = folds,
@@ -936,7 +999,6 @@ knitr::kable(
     align = c("r", "r", "r"),
   caption = "Earlier tract model and selected model by fold"
 )
-write_csv(fold_scores, "reports/assignment5/fold_comparison.csv")
 ```
 
 Allowing the size slope to vary by tract improved CV RMSE and reduced negative held-out predictions. The age-by-ring follow-up lowered CV RMSE from about $198,468 to $198,335 and reduced negative held-out predictions from 17 to 16. The $133 RMSE difference is small, so we do not treat this as a substantial gain. The selected model had lower RMSE in `r sum(fold_scores$selected_rmse < fold_scores$earlier_rmse)` of the ten folds compared with the earlier tract-intercept model. This is a comparison within the same CV run, not an independent test.
@@ -952,6 +1014,10 @@ Sources: [2023 ACS API](https://api.census.gov/data/2023/acs/acs5.html), [B19013
 ## Part 3: Final model
 
 Show your final model, the model log, and baseline vs. final residual maps.
+
+### Step 5: check where the guesses miss
+
+For every training house, we use its **out-of-fold guess**: a guess made while that house's price was hidden. A **residual map** colors each location by `sale price - guess`. Blue means the guess was too low, red means it was too high, and pale colors mean it was closer. A cluster of similar colors can show a place where the model is missing a local pattern.
 
 ### Choose the model and fit all cleaned training rows
 
@@ -1017,6 +1083,7 @@ summary(m_final)
 
 ```{r}
 #| label: residual-comparison
+#| fig-path: ../_figures/assignment5/
 #| fig-alt: "Baseline and selected-model maps of out-of-fold actual minus predicted prices, using the same color scale."
 #| fig-height: 7
 #| fig-width: 10
@@ -1085,6 +1152,7 @@ knitr::kable(cluster_counts,
 
 ```{r}
 #| label: lisa-map
+#| fig-path: ../_figures/assignment5/
 #| fig-alt: "Baseline and selected-model LISA maps showing significant clusters and outliers in out-of-fold residuals."
 #| fig-height: 7
 #| fig-width: 10
@@ -1128,6 +1196,14 @@ This is the best model among the formulas in the current comparison. We used the
 **4B.** Assessors judge their work with the **ratio** of predicted value to sale price. A ratio above 1 means the home is over-valued and its owner over-taxed. Does your model's ratio differ by neighborhood income? Connect your answer to your Part 1 cleaning rules and to "The Tax Divide."
 
 We use each training house's out-of-fold prediction here, rather than the prediction from the final model that was fitted to that house. The errors include every cleaned training row, including negative predictions. We group prices into the fixed bands used in Week 7.
+
+### Step 6: compare guesses with prices fairly
+
+The **ratio** is another way to describe a guess: `pred / sale_price`. If the ratio is `1`, the guess matches the sale price. If it is bigger than `1`, the guess is too high; if it is smaller than `1`, it is too low. For example, `120000 / 100000` is `1.2`, or 20% above the price. This is a model error measure, not an actual tax bill.
+
+```r
+example_ratio <- 120000 / 100000  # 1.2 means 20% above the price
+```
 
 ```{r}
 #| label: error-diagnostics
@@ -1226,6 +1302,7 @@ knitr::kable(
 ```
 ```{r}
 #| label: income-ratios
+#| fig-path: ../_figures/assignment5/
 #| fig-alt: "Median out-of-fold predicted-to-sale-price ratios by tract income group, with a reference line at one."
 #| fig-cap: "Median out-of-fold predicted/observed price ratios. Above 1 means overprediction, not a directly calculated tax bill."
 ggplot(filter(fairness, income_group != "Unknown"), aes(income_group, median_ratio)) +
@@ -1276,7 +1353,6 @@ knitr::kable(
     align = c("r", "r"),
   caption = "Tracts with remaining negative held-out predictions"
 )
-write_csv(negative_oof, "reports/assignment5/negative_oof_predictions.csv")
 ```
 
 There are still `r nrow(negative_oof)` negative held-out predictions. Allowing local size slopes helps, but ordinary linear regression does not guarantee positive prices. We do not claim that the issue is fixed just because it is less common.
@@ -1286,6 +1362,10 @@ There are still `r nrow(negative_oof)` negative held-out predictions. Allowing l
 ## Part 5: Predict the test houses (provided)
 
 Refit your final recipe on all training sales, then predict every test house. Set `f_final` to your final formula.
+
+### Step 7: make one guess for every hidden answer
+
+Now we teach the chosen recipe with all cleaned training houses, then ask it to guess the test houses. The test prices stay hidden the whole time. In the R code below, `predict()` takes the fitted model and the test-house facts, and returns one guessed price for each row.
 
 The final model was fitted on all cleaned training rows in Part 3. Here we predict every test house using training medians for missing predictors. We keep the raw outputs and list nonpositive predictions for review.
 
@@ -1312,24 +1392,13 @@ knitr::kable(
   caption = "Prediction checks"
 )
 
-write_csv(preds, "reports/assignment5/team_Jollof_predictions.csv")
-write_csv(model_log, "reports/assignment5/model_log.csv")
-write_csv(cleaning_log, "reports/assignment5/cleaning_log.csv")
-write_csv(st_drop_geometry(diagnostics), "reports/assignment5/oof_predictions.csv")
-write_csv(
-  tibble(id = train$id, property_group = train$property_group, fold = folds),
-  "reports/assignment5/training_folds.csv"
-)
-write_csv(cluster_counts, "reports/assignment5/lisa_counts.csv")
-write_csv(fairness, "reports/assignment5/income_ratios.csv")
-write_csv(price_fairness, "reports/assignment5/price_band_ratios.csv")
+write_csv(preds, "data/assignment5/team_XX_predictions.csv")
 
 review_predictions <- test %>%
   st_drop_geometry() %>%
   select(id, building_000sf, building_age, tract, is_multisale) %>%
   left_join(preds, by = "id") %>%
   filter(pred <= 0)
-write_csv(review_predictions, "reports/assignment5/predictions_needing_review.csv")
 knitr::kable(
   review_predictions %>% mutate(pred = money(pred)),
   col.names = c("ID", "Area (1,000 sq ft)", "Age", "Tract", "Multi-parcel", "Prediction"),
@@ -1358,13 +1427,12 @@ knitr::kable(
   digits = 3,
   caption = "Training coverage in tracts with nonpositive test predictions"
 )
-write_csv(review_tract_summary, "reports/assignment5/nonpositive_tract_context.csv")
 ```
 
 Our selected model's grouped 10-fold CV RMSE is `r money(final_cv_rmse)`, based on all `r nrow(train)` cleaned training rows. This is the same score used in model selection, not an independent test score. 
 The instructor's hidden-test RMSE is not yet available.
 
-The file is saved as `reports/assignment5/team_Jollof_predictions.csv`, with all `r nrow(preds)` test IDs in their original order. There are `r sum(preds$pred < 0)` negative predictions and `r sum(preds$pred == 0)` zeros. We have not changed them to a floor or dropped those houses. The table above checks whether their tracts have training examples and shows the observed size and age ranges. Having examples in the same tract does not guarantee a sensible prediction for every combination of characteristics. We cannot label these source records as errors from a negative model output alone. We have reviewed these nonpositive outputs and retained them in the export. They remain model failures, not credible house values or evidence that their source records should be deleted.
+The file is saved as `data/assignment5/team_XX_predictions.csv`, with all `r nrow(preds)` test IDs in their original order. There are `r sum(preds$pred < 0)` negative predictions and `r sum(preds$pred == 0)` zeros. We have not changed them to a floor or dropped those houses. The table above checks whether their tracts have training examples and shows the observed size and age ranges. Having examples in the same tract does not guarantee a sensible prediction for every combination of characteristics. We cannot label these source records as errors from a negative model output alone. We have reviewed these nonpositive outputs and retained them in the export. They remain model failures, not credible house values or evidence that their source records should be deleted.
 
 ---
 

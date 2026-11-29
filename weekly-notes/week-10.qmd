@@ -1,0 +1,286 @@
+---
+title: "Week 10: Geographic Cross-Validation and Logistic Regression"
+description: "A step-by-step R guide to testing spatial models and using logistic regression."
+author: "Leo Leung"
+date: 2026-11-06
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: false
+execute:
+  eval: false
+---
+
+## What you will learn
+
+This week has two parts:
+
+1. Test a spatial model by holding out a whole district, so nearby cells do not make the test look too easy.
+2. Use logistic regression to predict a yes/no outcome, then examine how a probability threshold changes a decision.
+
+The code is for learning and is not run when this note renders. The COMPAS example downloads the lecture dataset from ProPublica. The geographic example assumes you already have the lecture's `fishnet` and `police_districts` spatial data.
+
+## Part 1: Test a spatial model by district
+
+### Step 1: Why hold out a whole district?
+
+With random folds, a test cell can be surrounded by training cells that have very similar features and outcomes. The model may appear accurate because it has seen what happens nearby. This is **proximity leakage**.
+
+Instead, leave one police district out at a time. The model learns from the other districts, then predicts the district it did not see.
+
+### Step 2: Assign each cell to a district
+
+A cell can cross a district boundary. Use its center (centroid) to assign it to one district consistently.
+
+```{r}
+library(tidyverse)
+library(sf)
+
+# fishnet: one polygon per grid cell, with a cell_id column
+# police_districts: district polygons, with a dist_num column
+cell_district <- st_centroid(fishnet) %>%
+  st_join(police_districts %>% select(district = dist_num)) %>%
+  st_drop_geometry() %>%
+  select(cell_id, district)
+
+# Add the district label to each cell and keep cells inside a district.
+fishnet <- fishnet %>%
+  left_join(cell_district, by = "cell_id") %>%
+  filter(!is.na(district))
+```
+
+`st_join()` finds which district contains each cell center. `left_join()` adds that district name to the original grid data.
+
+### Step 3: Hold out one district and predict it
+
+Each round uses all but one district to fit the Poisson model. It then predicts burglaries in the held-out district. **MAE** (mean absolute error) is the average size of the prediction error, in burglaries per cell. Smaller MAE means closer predictions.
+
+```{r}
+districts <- unique(fishnet$district)
+
+cv_results <- map_dfr(districts, function(d) {
+  # Training data: every district except the one being tested.
+  train <- fishnet %>%
+    filter(district != d) %>%
+    st_drop_geometry()
+
+  # Test data: only the district held out in this round.
+  test <- fishnet %>%
+    filter(district == d) %>%
+    st_drop_geometry()
+
+  # Fit using the other districts, then predict this district.
+  fit <- glm(
+    burglaries ~ cars_cnt + log_light_nn1 + log_graffiti_nn3 +
+      loop_mi + dist_hotspot,
+    family = poisson,
+    data = train
+  )
+
+  predicted <- predict(fit, newdata = test, type = "response")
+
+  tibble(
+    district = d,
+    n_cells = nrow(test),
+    mae = mean(abs(test$burglaries - predicted))
+  )
+})
+
+cv_results
+```
+
+The `map_dfr()` loop repeats this process for every district and combines the results into one table. Check `n_cells` as well as `mae`: a district with very few cells can have an unstable error score.
+
+## Part 2: Predict a yes/no outcome with logistic regression
+
+### Step 1: Load and prepare the example data
+
+The lecture uses COMPAS screening data from Broward County, Florida. The target, `two_year_recid`, records whether a person was rearrested within two years. A rearrest record is not proof that a person committed a new crime.
+
+```{r}
+library(tidyverse)
+
+compas_url <- paste0(
+  "https://raw.githubusercontent.com/propublica/compas-analysis/",
+  "master/compas-scores-two-years.csv"
+)
+
+compas <- read_csv(compas_url, show_col_types = FALSE) %>%
+  # Keep cases near the screening date and with usable outcome/score data.
+  filter(
+    days_b_screening_arrest >= -30,
+    days_b_screening_arrest <= 30,
+    is_recid != -1,
+    c_charge_degree != "O",
+    score_text != "N/A"
+  ) %>%
+  # Turn categories into 0/1 indicators; add juvenile record counts.
+  mutate(
+    male = as.integer(sex == "Male"),
+    felony = as.integer(c_charge_degree == "F"),
+    juv_total = juv_fel_count + juv_misd_count + juv_other_count
+  )
+
+# How many people were rearrested? What share of the sample is that?
+count(compas, two_year_recid)
+mean(compas$two_year_recid)
+```
+
+In this filtered sample there are 6,172 people, and about 45.5% were rearrested. `two_year_recid` is the outcome we want to predict.
+
+### Step 2: Fit the logistic regression
+
+A yes/no outcome has values 0 and 1. Ordinary linear regression can predict below 0 or above 1, so its predictions do not always make sense as probabilities. Logistic regression keeps predicted probabilities between 0 and 1 by fitting a line on the **log-odds** scale and converting the result back to probability.
+
+```{r}
+recid_fit <- glm(
+  two_year_recid ~ age + priors_count + male + felony + juv_total,
+  family = binomial,
+  data = compas
+)
+
+summary(recid_fit)
+```
+
+Read the formula as: predict rearrest using age, prior records, sex indicator, charge type, and juvenile record count. `family = binomial` tells R to fit logistic regression. The lecture leaves race out of this model; leaving race out does not by itself make a model fair.
+
+### Step 3: Get probabilities
+
+R's default prediction is on the log-odds scale. Use `type = "response"` to get probabilities.
+
+```{r}
+# A value between 0 and 1 for each person.
+compas$p_hat <- predict(recid_fit, type = "response")
+
+head(compas$p_hat)
+```
+
+For example, a predicted probability of `0.70` means the model estimates a 70% chance of a recorded rearrest within two years for someone with those input values. It does not mean the outcome is certain.
+
+### Step 4: Read a coefficient as an odds ratio
+
+The coefficient for `priors_count` is measured in log-odds. Exponentiating a coefficient turns it into an **odds ratio**, which is easier to describe.
+
+```{r}
+# The odds ratio for one additional prior record.
+exp(coef(recid_fit)["priors_count"])
+```
+
+The lecture estimate is about **1.17**. This means each additional prior record is associated with about 17% higher odds of rearrest, holding the other model inputs fixed. It does **not** mean a 17 percentage-point increase in probability.
+
+To see why, compare predicted probabilities for two ages, before and after adding one prior record:
+
+```{r}
+people <- tibble(
+  age = c(22, 22, 50, 50),
+  priors_count = c(0, 1, 0, 1),
+  male = 1,
+  felony = 1,
+  juv_total = 0
+) %>%
+  mutate(probability = predict(recid_fit, newdata = ., type = "response"))
+
+people
+```
+
+Both people have the same odds multiplier for one extra prior record, but their probabilities change by different amounts. The S-curve is steepest in the middle and flatter near 0 and 1.
+
+## Part 3: Turn probability into a decision
+
+### Step 1: Pick a threshold
+
+The model gives probabilities. A person or agency chooses a threshold to make a yes/no label. For example, `0.5` means label someone high risk when the predicted probability is at least 50%.
+
+```{r}
+threshold <- 0.5
+compas$predicted_high_risk <- as.integer(compas$p_hat >= threshold)
+
+# Rows are the model's labels; columns are the observed outcomes.
+cm <- table(
+  predicted = compas$predicted_high_risk,
+  actual = compas$two_year_recid
+)
+cm
+```
+
+In the table, `1` means rearrested/high risk and `0` means not rearrested/low risk. The four outcomes are:
+
+- **True positive (TP):** predicted high risk and rearrested.
+- **False positive (FP):** predicted high risk but not rearrested.
+- **False negative (FN):** predicted low risk but rearrested.
+- **True negative (TN):** predicted low risk and not rearrested.
+
+### Step 2: Measure the kinds of errors
+
+Sensitivity asks, “Of the people rearrested, how many did the model flag?” Specificity asks, “Of the people not rearrested, how many did it leave unflagged?” Precision asks, “Of the people flagged, how many were rearrested?”
+
+```{r}
+# Name the four cells so the formulas are easier to follow.
+TP <- cm["1", "1"]
+FP <- cm["1", "0"]
+FN <- cm["0", "1"]
+TN <- cm["0", "0"]
+
+sensitivity <- TP / (TP + FN)
+specificity <- TN / (TN + FP)
+precision <- TP / (TP + FP)
+accuracy <- (TP + TN) / sum(cm)
+
+c(sensitivity = sensitivity,
+  specificity = specificity,
+  precision = precision,
+  accuracy = accuracy)
+```
+
+### Step 3: Compare thresholds
+
+A lower threshold flags more people. It usually catches more people who are rearrested (higher sensitivity), while also flagging more people who are not (lower specificity). A higher threshold usually does the reverse.
+
+```{r}
+thresholds <- c(0.3, 0.5, 0.7)
+
+threshold_results <- map_dfr(thresholds, function(t) {
+  predicted <- as.integer(compas$p_hat >= t)
+
+  # Force rows and columns to include 0 and 1, even if a cell count is zero.
+  counts <- table(
+    predicted = factor(predicted, levels = c(0, 1)),
+    actual = factor(compas$two_year_recid, levels = c(0, 1))
+  )
+
+  tp <- counts["1", "1"]
+  fp <- counts["1", "0"]
+  fn <- counts["0", "1"]
+  tn <- counts["0", "0"]
+
+  tibble(
+    threshold = t,
+    flagged = tp + fp,
+    sensitivity = tp / (tp + fn),
+    specificity = tn / (tn + fp),
+    precision = tp / (tp + fp)
+  )
+})
+
+threshold_results
+```
+
+In the lecture results, threshold `0.3` flags many more people and has higher sensitivity, but lower specificity. Threshold `0.7` flags fewer people, but misses more people who were rearrested. Accuracy by itself does not show which error matters more.
+
+## What should the threshold be?
+
+That depends on what the label causes. If “high risk” means detention, a false positive can cost someone their freedom. If it means an offer of voluntary support, a false positive may have a much smaller cost. The same probabilities can therefore call for different thresholds in different programs.
+
+A threshold is a policy decision for people to make. The model cannot decide how to balance the consequences of false positives and false negatives.
+
+## Key ideas to remember
+
+- Hold out whole districts to test whether a spatial model works beyond nearby cells.
+- Logistic regression is useful when the outcome is yes/no.
+- `predict(..., type = "response")` returns probabilities.
+- An odds ratio of 1.17 means 17% higher odds, not 17 percentage points higher probability.
+- Changing the threshold changes the balance between false positives and false negatives.
+- Predicted rearrest is a prediction about a record, not proof of a new crime.
+
+**Next week:** ROC curves compare thresholds, and the course examines why leaving race out of a model does not automatically make it fair.
