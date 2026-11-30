@@ -9,10 +9,10 @@ project:
     - "!practice/"
 
 website:
-  title: "Leo Leung - MUSA 5080 Portfolio"        # <-- CHANGE THIS
+  title: "Leo Leung | MUSA 5080: Public Policy Analytics"
   description: "Public Policy Analytics portfolio"
   navbar:
-    title: "Portfolio"
+    title: "MUSA 5080 Portfolio"
     left:
       - href: index.qmd
         text: Home
