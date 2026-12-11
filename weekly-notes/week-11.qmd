@@ -1,0 +1,222 @@
+---
+title: "Week 11 — Logistic Regression, ROC, and Fairness"
+description: "A step-by-step R guide to the COMPAS lab, from predicted probabilities to group error rates."
+author: "Leo Leung"
+date: 2026-12-10
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: false
+    code-overflow: wrap
+execute:
+  eval: false
+---
+
+The lab asks whether a model that omits race still makes different kinds of mistakes across racial groups. Work through the code blocks in order in RStudio. Each checkpoint gives you a result to look for. [Week 11 lab](http://localhost:3168/week11_lab.html)
+
+## Step 1 — Load and clean the data
+
+Each row is a person assessed by COMPAS in Broward County, Florida. The column `two_year_recid` is `1` for a recorded rearrest within two years and `0` otherwise.
+
+```{r}
+# Run once if you need these packages:
+# install.packages(c("tidyverse", "pROC"))
+library(tidyverse)
+library(pROC)
+
+compas_url <- paste0(
+  "https://raw.githubusercontent.com/propublica/compas-analysis/",
+  "master/compas-scores-two-years.csv"
+)
+compas_raw <- read_csv(compas_url, name_repair = make.unique, show_col_types = FALSE)
+
+compas <- compas_raw |>
+  filter(
+    between(days_b_screening_arrest, -30, 30),
+    is_recid != -1,
+    c_charge_degree != "O",
+    score_text != "N/A"
+  ) |>
+  mutate(
+    male = as.integer(sex == "Male"),
+    felony = as.integer(c_charge_degree == "F"),
+    juv_total = juv_fel_count + juv_misd_count + juv_other_count
+  )
+
+nrow(compas)
+mean(compas$two_year_recid)
+```
+
+`make.unique` gives duplicate column names a suffix, keeping the first `priors_count` and `decile_score` under their original names. `filter()` keeps screenings within 30 days of arrest in either direction and removes unknown outcomes, ordinary traffic offenses, and missing scores. `mutate()` creates two 0/1 inputs and totals the juvenile record counts.
+
+**Checkpoint.** There are **6,172 people**, and **45.5%** were rearrested. The mean of a 0/1 column is the share of rows with a `1`.
+
+## Step 2 — Fit the model and predict probabilities
+
+Read `outcome ~ inputs` as “predict the outcome using these inputs.” `family = binomial` fits logistic regression, and `type = "response"` gives probabilities between 0 and 1.
+
+```{r}
+fit <- glm(
+  two_year_recid ~ age + priors_count + male + felony + juv_total,
+  family = binomial,
+  data = compas
+)
+
+exp(coef(fit))  # Convert log-odds coefficients to odds ratios.
+compas <- compas |>
+  mutate(pred = predict(fit, type = "response"))
+
+compas |> select(two_year_recid, pred) |> head()
+```
+
+**Checkpoint.** The odds ratio for `priors_count` is about **1.17**. Each additional prior record is associated with **17% higher odds** of rearrest when the other model inputs stay fixed. The change in probability depends on the starting probability.
+
+The lab fits and evaluates the model on the same data. These numbers describe this sample. A held-out dataset would test performance on new people.
+
+## Step 3 — Turn probabilities into flags
+
+Flag anyone with `pred >= 0.50`. The confusion matrix puts the model's flag in the rows and actual rearrest in the columns.
+
+```{r}
+compas <- compas |> mutate(flag = as.integer(pred >= 0.50))
+table(predicted = compas$flag, actual = compas$two_year_recid)
+```
+
+| Model decision | No rearrest (`0`) | Rearrest (`1`) |
+|---|---:|---:|
+| Unflagged (`0`) | 2,650 true negatives | 1,258 false negatives |
+| Flagged (`1`) | 713 false positives | 1,551 true positives |
+
+**Checkpoint.** Sensitivity is `1551 / (1551 + 1258)` ≈ **55%** of rearrested people flagged. Specificity is `2650 / (2650 + 713)` ≈ **79%** of people without a rearrest left unflagged. Overall accuracy is about **68%**.
+
+## Step 4 — Compare cutoffs
+
+Put the same calculations in a function so you can change one number at a time. Each denominator counts the people who actually had the corresponding outcome.
+
+```{r}
+rates_at <- function(data, cutoff) {
+  data |>
+    mutate(flag = as.integer(pred >= cutoff)) |>
+    summarize(
+      sensitivity = sum(flag == 1 & two_year_recid == 1) / sum(two_year_recid == 1),
+      specificity = sum(flag == 0 & two_year_recid == 0) / sum(two_year_recid == 0),
+      accuracy = mean(flag == two_year_recid),
+      .groups = "drop"
+    )
+}
+
+bind_rows(
+  `0.30` = rates_at(compas, 0.30),
+  `0.50` = rates_at(compas, 0.50),
+  `0.70` = rates_at(compas, 0.70),
+  .id = "cutoff"
+)
+```
+
+| Cutoff | Sensitivity | Specificity |
+|---:|---:|---:|
+| 0.30 | 90% | 31% |
+| 0.50 | 55% | 79% |
+| 0.70 | 20% | 96% |
+
+A lower cutoff catches more rearrests and also flags more people without a rearrest.
+
+## Step 5 — Compare rankings with ROC and AUC
+
+The **receiver operating characteristic (ROC) curve** compares cutoffs. The x-axis shows the **false-positive rate** (`1 - specificity`), and the y-axis shows the **true-positive rate** (sensitivity). **AUC** is the area under that curve. An AUC of 0.73 means that about 73% of the time, the score ranks a randomly selected person who was rearrested above one who was not, counting a tie as half a win.
+
+```{r}
+roc_model <- roc(compas$two_year_recid, compas$pred, direction = "<", quiet = TRUE)
+roc_compas <- roc(compas$two_year_recid, compas$decile_score, direction = "<", quiet = TRUE)
+
+auc(roc_model)
+auc(roc_compas)
+
+ggroc(list(Logistic = roc_model, COMPAS = roc_compas), legacy.axes = TRUE) +
+  geom_abline(linetype = "dashed", color = "grey50") +
+  labs(x = "False-positive rate", y = "True-positive rate", color = NULL) +
+  theme_minimal()
+```
+
+**Checkpoint.** The logistic model has AUC **0.730** and the COMPAS score has AUC **0.710** on these records. The curves show how well the scores rank people across cutoffs. The dashed line represents chance ranking (AUC 0.50).
+
+## Step 6 — Check who gets flagged or missed
+
+Keep the cutoff at 0.50. Calculate rates separately for Black and white defendants using the source's race labels. **FPR** asks what share of people without a rearrest were flagged. **FNR** asks what share of rearrested people were missed.
+
+```{r}
+audit_groups <- c("African-American", "Caucasian")
+
+compas |>
+  filter(race %in% audit_groups) |>
+  group_by(race) |>
+  summarize(
+    n = n(),
+    rearrest_rate = mean(two_year_recid),
+    fpr = sum(flag == 1 & two_year_recid == 0) / sum(two_year_recid == 0),
+    fnr = sum(flag == 0 & two_year_recid == 1) / sum(two_year_recid == 1),
+    accuracy = mean(flag == two_year_recid),
+    .groups = "drop"
+  )
+```
+
+| Group | People | Rearrest rate | FPR | FNR | Accuracy |
+|---|---:|---:|---:|---:|---:|
+| Black | 3,175 | 52.3% | 29.5% | 34.4% | 68.0% |
+| White | 2,103 | 39.1% | 14.1% | 60.3% | 67.9% |
+
+Overall accuracy is nearly equal. Among people without a rearrest, Black defendants were flagged about twice as often. Among people who were rearrested, white defendants were missed more often.
+
+## Step 7 — See what changes when you add race
+
+Age and prior records vary across groups in this sample. Such inputs can carry information associated with race. Recorded criminal history can also reflect differences in policing exposure. First compare the inputs, then add the lab's `black` indicator and repeat the error check at the same cutoff.
+
+```{r}
+compas |>
+  filter(race %in% audit_groups) |>
+  group_by(race) |>
+  summarize(mean_age = mean(age), mean_priors = mean(priors_count))
+
+compas <- compas |> mutate(black = as.integer(race == "African-American"))
+fit_with_race <- update(fit, . ~ . + black, data = compas)
+pred_with_race <- predict(fit_with_race, type = "response")
+
+auc(roc(compas$two_year_recid, pred_with_race, direction = "<", quiet = TRUE))
+
+compas |>
+  mutate(pred = pred_with_race) |>
+  filter(race %in% audit_groups) |>
+  group_by(race) |>
+  rates_at(0.50) |>
+  transmute(race, fpr = 1 - specificity)
+```
+
+`update()` reuses the original formula and adds one term. The added indicator compares Black defendants to everyone else when fitting. The error table focuses on Black and white defendants.
+
+**Checkpoint.** Black defendants averaged **4.24** prior records and were **32.4** years old. White defendants averaged **2.29** priors and were **37.5** years old. Adding the indicator leaves AUC near **0.73** and widens the FPR gap from about **15** to **21 percentage points**. Omitting race from a formula can still leave substantial error gaps.
+
+**Practice.** Try `update(fit, . ~ . - priors_count)` to remove prior records. Predict again and check how AUC and the FPR gap change.
+
+## Step 8 — Check calibration
+
+A model is **well calibrated** when the average predicted probability is close to the observed outcome rate among people with similar scores. Bin the original predictions, then compare the averages for each group. Keep the counts so you can recognize estimates based on few people.
+
+```{r}
+compas |>
+  filter(race %in% audit_groups) |>
+  mutate(pred_bin = cut(
+    pred, breaks = c(0, 0.30, 0.40, 0.50, 0.60, 0.70, 1),
+    right = FALSE, include.lowest = TRUE
+  )) |>
+  group_by(pred_bin, race) |>
+  summarize(
+    n = n(),
+    mean_pred = mean(pred),
+    actual_rate = mean(two_year_recid),
+    .groups = "drop"
+  ) |>
+  print(n = Inf)
+```
+
+**Checkpoint.** In the 0.40–0.50 bin, the model predicted **45.1%** on average for Black defendants and **44.8%** for white defendants. The observed rates were **43.5%** and **42.3%**, respectively. Check the other bins the same way. Small calibration gaps in some bins can coexist with large differences in error rates at the 0.50 cutoff.
