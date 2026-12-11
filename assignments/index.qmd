@@ -2,7 +2,9 @@
 title: "Assignments"
 description: "Graded work for MUSA 5080."
 listing:
-  contents: "assignment*.qmd"
+  contents:
+    - "final_project.qmd"
+    - "assignment*.qmd"
   sort: "date desc"
   type: default
   fields: [title, date, description]
